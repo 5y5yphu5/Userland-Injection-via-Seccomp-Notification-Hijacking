@@ -1,36 +1,39 @@
-# Makefile
-
 CC = gcc
-CFLAGS = -Wall -Wextra -O2
-BUILD_DIR = build
-INJ_DIR = src/injector
-LDR_DIR = src/loader
-TOOLS_DIR = tools
+CFLAGS = -Wall -Wextra -g -Iinclude
 
-INJ_SRCS = $(INJ_DIR)/main.c $(INJ_DIR)/supervisor.c $(INJ_DIR)/memfd_utils.c
-LDR_SRCS = $(LDR_DIR)/ifunc_stager.c $(LDR_DIR)/crypto.c $(LDR_DIR)/executor.c
+INJECTOR_SRC = src/injector/main.c src/injector/supervisor.c src/injector/memfd_utils.c
+LOADER_SRC = src/loader/ifunc_stager.c src/loader/executor.c src/loader/crypto.c
 
-all: prep loader injector
+# Crypto and payload paths
+CRYPTO_TOOL = tools/crypto.py
+RAW_SHELLCODE = payload.bin
+ENCRYPTED_SHELLCODE_HEADER = src/loader/shellcode.h
 
-prep:
-	@echo "[*] Creating build directory and generating mock shellcode..."
-	mkdir -p $(BUILD_DIR)
-	@# Generate a safe mock payload (NOP sled + RET) for initial testing
-	echo -ne "\x90\x90\x90\x90\xc3" > $(BUILD_DIR)/raw_shellcode.bin
-	python3 $(TOOLS_DIR)/encrypt_shellcode.py $(BUILD_DIR)/raw_shellcode.bin $(BUILD_DIR)/encrypted_shellcode.h
+all: build_dir build/injector
 
-loader: prep
-	@echo "[*] Compiling freestanding loader payload..."
-	$(CC) -shared -fPIC -nostartfiles $(LDR_SRCS) -o $(BUILD_DIR)/loader.so
-	@echo "[*] Converting loader.so to C header..."
-	xxd -i $(BUILD_DIR)/loader.so > $(BUILD_DIR)/loader_hex.h
+build_dir:
+	mkdir -p build
 
-injector: loader
-	@echo "[*] Compiling Seccomp supervisor injector..."
-	$(CC) $(CFLAGS) $(INJ_SRCS) -o $(BUILD_DIR)/injector
+# 1. Generate the encrypted shellcode header first
+$(ENCRYPTED_SHELLCODE_HEADER): $(RAW_SHELLCODE) $(CRYPTO_TOOL)
+	@echo "[*] Encrypting shellcode..."
+	python3 $(CRYPTO_TOOL) $(RAW_SHELLCODE) $(ENCRYPTED_SHELLCODE_HEADER)
+
+# 2. Compile the loader, ensuring the generated shellcode header exists
+build/loader.so: $(LOADER_SRC) $(ENCRYPTED_SHELLCODE_HEADER)
+	@echo "[*] Compiling loader.so..."
+	$(CC) -shared -fPIC -nostartfiles -Iinclude $(LOADER_SRC) -o $@
+
+# 3. Convert the compiled loader.so to a C header
+build/loader.h: build/loader.so
+	@echo "[*] Generating loader.h..."
+	cd build && xxd -i loader.so > loader.h
+
+# 4. Compile the final injector executable
+build/injector: $(INJECTOR_SRC) build/loader.h
+	@echo "[*] Compiling injector..."
+	$(CC) $(CFLAGS) $(INJECTOR_SRC) -o $@
 
 clean:
 	@echo "[*] Cleaning build artifacts..."
-	rm -rf $(BUILD_DIR)
-
-.PHONY: all prep loader injector clean
+	rm -rf build $(ENCRYPTED_SHELLCODE_HEADER)

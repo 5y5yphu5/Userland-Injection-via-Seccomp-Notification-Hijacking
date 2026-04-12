@@ -1,29 +1,22 @@
-/* src/injector/main.c */
-
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
-#include <sys/un.h>
-#include <errno.h>
+//#include <fcntl.h>
 
-#include "../../include/seccomp_filter.h"
+#include "seccomp_filter.h"
+#include "../../build/loader.h"
+#include "memfd_utils.h"
+#include "supervisor.h"
 
-/* External declarations linking the isolated Pitchfork modules */
-extern int create_masqueraded_payload_fd(void);
-extern void supervisor_loop(int notify_fd, int payload_fd);
-
-/*
- * IPC Utility: Transmits a file descriptor over a UNIX domain socket.
- * Facilitates the transfer of the Seccomp listener FD from the restricted
- * child process to the privileged supervisor parent.
- */
 static int send_fd(int sock, int fd) {
     struct msghdr msg = {0};
+    struct cmsghdr *cmsg;
     char buf[CMSG_SPACE(sizeof(int))];
     char dummy = '*';
     struct iovec io = { .iov_base = &dummy, .iov_len = 1 };
@@ -33,24 +26,22 @@ static int send_fd(int sock, int fd) {
     msg.msg_control = buf;
     msg.msg_controllen = sizeof(buf);
 
-    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg = CMSG_FIRSTHDR(&msg);
     cmsg->cmsg_level = SOL_SOCKET;
     cmsg->cmsg_type = SCM_RIGHTS;
     cmsg->cmsg_len = CMSG_LEN(sizeof(int));
     memcpy(CMSG_DATA(cmsg), &fd, sizeof(int));
 
     if (sendmsg(sock, &msg, 0) < 0) {
-        perror("[-] sendmsg failed");
+        perror("sendmsg");
         return -1;
     }
     return 0;
 }
 
-/*
- * IPC Utility: Receives a file descriptor from a UNIX domain socket.
- */
 static int recv_fd(int sock) {
     struct msghdr msg = {0};
+    struct cmsghdr *cmsg;
     char buf[CMSG_SPACE(sizeof(int))];
     char dummy;
     struct iovec io = { .iov_base = &dummy, .iov_len = 1 };
@@ -62,11 +53,11 @@ static int recv_fd(int sock) {
     msg.msg_controllen = sizeof(buf);
 
     if (recvmsg(sock, &msg, 0) < 0) {
-        perror("[-] recvmsg failed");
+        perror("recvmsg");
         return -1;
     }
 
-    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg = CMSG_FIRSTHDR(&msg);
     if (cmsg == NULL || cmsg->cmsg_type != SCM_RIGHTS) {
         return -1;
     }
@@ -78,87 +69,79 @@ static int recv_fd(int sock) {
 typedef struct {
     int parent;
     int child;
-} ipc_channel_t;
+} fd_pair_t;
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <target_executable> [args...]\n", argv[0]);
-        exit(EXIT_FAILURE);
+        fprintf(stderr, "Usage: %s <target> [args...]\n", argv[0]);
+        return 1;
     }
 
-    /* 1. Pre-Execution Payload Provisioning 
-       Delegated to memfd_utils.c to maintain modularity. */
-    int payload_fd = create_masqueraded_payload_fd();
-    if (payload_fd < 0) {
-        fprintf(stderr, "[-] Failed to provision isolated payload memory.\n");
-        exit(EXIT_FAILURE);
-    }
-
-    /* 2. IPC Channel Establishment */
-    int sockets[2];
+    int sockets[2] = { -1, -1 };
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) < 0) {
-        perror("[-] socketpair failed");
-        exit(EXIT_FAILURE);
+        perror("socketpair");
+        return 1;
     }
-    ipc_channel_t channel = { .parent = sockets[0], .child = sockets[1] };
 
-    /* 3. Execution Divergence */
+    fd_pair_t sv = { 
+        .parent = sockets[0],
+        .child = sockets[1],
+    };
+
+    int so_fd = create_loader_memfd(loader_so, loader_so_len);
+    if (so_fd < 0) {
+        return 1;
+    }
+
     pid_t pid = fork();
     if (pid < 0) {
-        perror("[-] fork failed");
-        exit(EXIT_FAILURE);
+        perror("fork");
+        return 1;
     }
 
     if (pid == 0) {
-        /* ----- TARGET ENVIRONMENT (Child) ----- */
-        close(channel.parent);
+        close(sv.parent);
 
-        /* Enforce unprivileged Seccomp-BPF attachment constraints */
+        /*int null_fd = open("/dev/null", O_WRONLY);
+        if (null_fd >= 0) {
+            dup2(null_fd, STDERR_FILENO);
+            close(null_fd);
+        }*/
+
         if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) {
-            perror("[-] prctl(NO_NEW_PRIVS) failed");
-            exit(EXIT_FAILURE);
+            perror("prctl(NO_NEW_PRIVS)");
+            exit(1);
         }
 
-        /* * Apply the Seccomp filter utilizing SECCOMP_FILTER_FLAG_NEW_LISTENER.
-         * The seccomp_bpf_prog definition is imported from include/seccomp_filter.h.
-         */
-        int notify_fd = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, &seccomp_bpf_prog);
+        int notify_fd = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, &prog);
         if (notify_fd < 0) {
-            perror("[-] seccomp(NEW_LISTENER) failed");
-            exit(EXIT_FAILURE);
+            perror("seccomp");
+            exit(1);
         }
 
-        /* Export the listener descriptor to the supervisor */
-        if (send_fd(channel.child, notify_fd) < 0) {
-            fprintf(stderr, "[-] Failed to transmit Seccomp notification FD.\n");
-            exit(EXIT_FAILURE);
+        if (send_fd(sv.child, notify_fd) < 0) {
+            fprintf(stderr, "Failed to send notify_fd\n");
+            exit(1);
         }
         
         close(notify_fd);
-        close(channel.child);
+        close(sv.child);
 
-        /* * Trigger dynamic linking via execvp. 
-         * Control transitions entirely to the loader logic intercepted by the supervisor. 
-         */
-        execvp(argv[1], &argv[1]);
-        perror("[-] execvp failed");
-        exit(EXIT_FAILURE);
+        execv(argv[1], &argv[1]);
+        perror("execv");
+        exit(1);
     }
 
-    /* ----- SUPERVISOR ENVIRONMENT (Parent) ----- */
-    close(channel.child);
+    close(sv.child);
 
-    /* Ingest the listener descriptor */
-    int notify_fd = recv_fd(channel.parent);
+    int notify_fd = recv_fd(sv.parent);
     if (notify_fd < 0) {
-        fprintf(stderr, "[-] Failed to receive Seccomp notification FD.\n");
-        exit(EXIT_FAILURE);
+        fprintf(stderr, "Failed to receive notify_fd\n");
+        return 1;
     }
-    close(channel.parent);
+    close(sv.parent);
 
-    /* 4. Transition to Event Monitoring
-       Delegated to supervisor.c for syscall validation and emulation. */
-    supervisor_loop(notify_fd, payload_fd);
+    supervisor_loop(notify_fd, so_fd);
 
     return 0;
 }
