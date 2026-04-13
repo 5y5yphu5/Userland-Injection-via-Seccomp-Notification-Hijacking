@@ -1,6 +1,5 @@
 #include "executor.h"
 
-// IFUNC trigger
 static void dummy_func(void){};
 
 static void* payload_resolver(void) {

@@ -24,7 +24,6 @@ static inline void *cpymem(void *dest, const void *src, unsigned long n) {
     return dest;
 }
 
-// ADD THE HIDDEN VISIBILITY ATTRIBUTE HERE
 __attribute__((visibility("hidden"))) void execute_shellcode(void) {
     if (g_already_ran) return;
     g_already_ran = 1;

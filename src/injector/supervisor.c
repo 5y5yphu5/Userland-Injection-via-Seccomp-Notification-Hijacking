@@ -28,6 +28,8 @@
     return true;
 }*/
 
+// more robust implementation(i hope)
+
 static bool should_hijack_open(struct seccomp_notif *req) {
     int flags = (int)req->data.args[2];
 

@@ -51,11 +51,9 @@ def main():
         print("[-] Error: Input shellcode file is empty.", file=sys.stderr)
         sys.exit(1)
 
-    # Generate a 16-byte random key
     key = os.urandom(16)
     ciphertext = rc4_encrypt(plaintext, key)
 
-    # Format bytes for C array initialization
     key_formatted = format_c_array(key)
     cipher_formatted = format_c_array(ciphertext)
 
